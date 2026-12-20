@@ -1,4 +1,4 @@
-"""获取关注分组内 UP 主在截止时间（check_point）之后发布的视频动态。"""
+"""获取关注分组内 UP 主在截止时间（check_point）之后发布的视频动态。仅特别关注模式下只收录特别关注 UP 主。"""
 import logging
 import time
 
@@ -81,10 +81,18 @@ def _run(bili):
     if not reached:
         logger.warning('已翻 %d 页仍未到达截止时间，更早的动态将被跳过', config.MAX_DYNAMIC_FETCH_PAGE)
 
-    targets = [i for i in items if i['uid'] in follow]
+    only_special = db.only_special_follow()
+    allowed = (follow & special) if only_special else follow
+    if only_special:
+        logger.info('仅特别关注模式：本轮只收录 %d 位特别关注 UP 主的动态', len(allowed))
+        if not allowed:
+            logger.warning('仅特别关注已开启，但当前没有可监控的特别关注 UP 主')
+    targets = [i for i in items if i['uid'] in allowed]
     target_vids = [i['vid'] for i in targets]
-    existing = {r['vid'] for r in db.query(f'SELECT vid FROM videos WHERE vid IN ({db.marks(target_vids)})',
-                                           target_vids)}
+    existing = set()
+    if target_vids:
+        existing = {r['vid'] for r in db.query(f'SELECT vid FROM videos WHERE vid IN ({db.marks(target_vids)})',
+                                               target_vids)}
 
     docs = []
     for item in targets:
@@ -104,4 +112,5 @@ def _run(bili):
         db.set_setting('check_point', new_checkpoint)
         logger.info('动态截止时间更新为 %s', format_ts(new_checkpoint))
 
-    return f'扫描 {len(items)} 条动态，新增 {inserted} 个稿件'
+    suffix = '（仅特别关注）' if only_special else ''
+    return f'扫描 {len(items)} 条动态，新增 {inserted} 个稿件{suffix}'

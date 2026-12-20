@@ -284,6 +284,10 @@ def delete_settings(*keys):
     execute(f'DELETE FROM settings WHERE key IN ({marks(keys)})', keys)
 
 
+def only_special_follow():
+    return bool(get_setting('only_special_follow', False))
+
+
 # ---------- 稿件 ----------
 
 VIDEO_FIELDS = {

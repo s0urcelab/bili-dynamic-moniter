@@ -289,7 +289,7 @@ UP 主信息：`{ uid, uname, avatar, sign, video_count, latest_at }`，字段�
 - `worker.online`：worker 每 10 秒写一次心跳，超过 60 秒没有心跳即视为离线。
 - `last_status`：上一轮的结果，`ok` / `failed` / `timeout`，从未运行过为 `null`。
 - `last_summary`：上一轮的处理摘要。
-- `last_error` / `last_error_item` / `last_error_at`：最近一次错误及对应稿件（形如 `[BV1xx] 标题`）。成功的轮次不会清空它，便于事后排查。
+- `last_error` / `last_error_item` / `last_error_at`：最近一次错误及对应稿件（形如 `[BV1xx] 标题`）。仅在上一轮失败或超时时有意义；阶段整体成功后会清空。稿件级失败如果没有让整轮失败，下一轮成功后也会被覆盖。
 - `paused_reason`：被自动暂停的原因。上传阶段连续多个稿件失败（默认 3 个，通常是云盘登录失效）时会自动关闭并写入这个字段。
 - `consecutive_failures`：当前连续失败的稿件数。
 
@@ -379,6 +379,18 @@ UP 主信息：`{ uid, uname, avatar, sign, video_count, latest_at }`，字段�
 ---
 
 ## 管理接口：系统
+
+### `GET /api/admin/settings`
+
+```json
+{ "only_special_follow": false }
+```
+
+- `only_special_follow`：仅特别关注。开启后，获取动态阶段只收录关注分组中特别关注 UP 主的稿件；下载阶段按时长自动拾取时也只处理这些 UP 主。精选稿件、手动导入和后台要求重新下载的稿件不受影响。默认关闭。
+
+### `PUT /api/admin/settings`
+
+更新设置。请求体：`{ "only_special_follow": true }`。返回更新后的设置对象。下一轮获取动态 / 下载任务即生效。
 
 ### `GET /api/admin/checkpoint`
 

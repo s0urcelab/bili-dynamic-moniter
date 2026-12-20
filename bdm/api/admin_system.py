@@ -126,6 +126,27 @@ def check_cookie(kind):
     return ok({**cookies.describe(kind), 'download_resumed': resumed})
 
 
+def _settings_view():
+    return {'only_special_follow': db.only_special_follow()}
+
+
+@bp.get('/settings')
+def get_settings():
+    return ok(_settings_view())
+
+
+@bp.put('/settings')
+def update_settings():
+    data = body()
+    if 'only_special_follow' not in data:
+        raise ApiError('需要 only_special_follow')
+    value = data['only_special_follow']
+    if not isinstance(value, bool):
+        raise ApiError('only_special_follow 必须是布尔值')
+    db.set_setting('only_special_follow', value)
+    return ok(_settings_view(), '已开启仅特别关注' if value else '已关闭仅特别关注')
+
+
 @bp.get('/checkpoint')
 def get_checkpoint():
     ts = db.get_setting('check_point')

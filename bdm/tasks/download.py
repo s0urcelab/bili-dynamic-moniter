@@ -34,9 +34,20 @@ class _YtdlpLogger:
         logger.error(msg)
 
 
-def candidates(limit):
+def _duration_filter():
+    """自动下载的时长条件。仅特别关注模式下，按时长拾取的稿件还必须来自特别关注 UP 主。"""
     in_range = 'duration > ? AND duration < ?'
-    in_range_args = (config.DOWNLOAD_MIN_DURATION, config.DOWNLOAD_MAX_DURATION)
+    args = (config.DOWNLOAD_MIN_DURATION, config.DOWNLOAD_MAX_DURATION)
+    if not db.only_special_follow():
+        return in_range, args
+    special = [int(uid) for uid in db.get_setting('special_follow_list', [])]
+    if not special:
+        return '0', ()
+    return f'{in_range} AND uid IN ({db.marks(special)})', (*args, *special)
+
+
+def candidates(limit):
+    in_range, in_range_args = _duration_filter()
     selected = f'ustatus >= {UStatus.SELECTED}'
     requested = 'dl_requested = 1'  # 后台手动要求重新下载，不受时长限制
     non_retryable = ', '.join(str(s) for s in DStatus.NON_RETRYABLE)

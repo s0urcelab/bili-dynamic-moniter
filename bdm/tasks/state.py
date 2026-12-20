@@ -8,7 +8,7 @@ task_state 表：worker 与 API 之间共享的任务状态。每个阶段一行
     running               调度进程是否正在运行该阶段
     last_started_at / last_finished_at / last_status(ok|failed|timeout)
     last_summary          阶段本轮的处理摘要
-    last_error / last_error_item / last_error_at   最近一次错误（跨轮保留，便于排查）
+    last_error / last_error_item / last_error_at   最近一次错误；本轮正常结束时清空
     error_in_run          本轮子进程是否已上报过错误
     consecutive_failures  连续失败的稿件数（目前用于上传的自动暂停）
 """
@@ -125,7 +125,11 @@ def mark_started(name):
 
 def mark_finished(name, status, fallback_error=None):
     now = _now()
-    _update(name, {'running': False, 'last_finished_at': now, 'last_status': status})
+    fields = {'running': False, 'last_finished_at': now, 'last_status': status}
+    # 阶段整体成功即视为本轮已恢复，稿件级失败留给下一轮覆盖
+    if status == 'ok' and not fallback_error:
+        fields.update({'last_error': None, 'last_error_item': None, 'last_error_at': None})
+    _update(name, fields)
     if fallback_error:
         # 子进程本轮已上报更具体的错误时不覆盖
         db.execute('UPDATE task_state SET last_error = ?, last_error_item = NULL, last_error_at = ? '
