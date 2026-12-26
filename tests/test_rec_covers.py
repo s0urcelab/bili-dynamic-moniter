@@ -67,10 +67,38 @@ class TestCovers(unittest.TestCase):
         self.assertEqual(self.http.call_args.args[1], 'https://i0.hdslb.com/real')
         self.client.assert_not_called()
 
+    def test_origin_https_upgrade(self):
+        for prefix in ('http:', ''):
+            self.http.side_effect = [response(self.data)]
+            self.item['cover'] = prefix + '//i2.hdslb.com/a.jpg?x=1'
+            self.assertEqual(covers.get_cover(self.item)[-1], 'origin')
+            self.assertEqual(self.http.call_args.args[1], 'https://i2.hdslb.com/a.jpg?x=1')
+        self.client.assert_not_called()
+
+    def test_cloud_cdn_redirect(self):
+        target = 'https://cloudcube.wuxi.cn/file?sign=redacted'
+        self.http.side_effect = [response(status=302, Location=target), response(self.data)]
+        self.assertEqual(covers.get_cover(dict(self.item, cover=''))[-1], 'cloud')
+        self.assertEqual(self.http.call_args.args[1], target)
+        with self.assertRaises(covers.CoverUnavailable):
+            covers._fetch(target, covers._CLOUD)
+        self.assertEqual(self.http.call_count, 2)
+
+    def test_cloud_redirect_limits_and_logs(self):
+        for bad in ('https://other.wuxi.cn', 'https://sub.cloudcube.wuxi.cn',
+                    'http://cloudcube.wuxi.cn', 'https://cloudcube.wuxi.cn:8443'):
+            self.http.reset_mock()
+            self.http.side_effect = [response(status=302, Location=bad + '/private?sign=secret')]
+            with self.assertLogs(covers.logger, 'INFO') as logs, self.assertRaises(covers.CoverUnavailable):
+                covers.get_cover(dict(self.item, cover=''))
+            self.assertIn('untrusted_url hop=1', str(logs.output))
+            self.assertNotIn('private', str(logs.output))
+            self.assertEqual(self.http.call_count, 1)
+
     def test_bad_urls_never_requested(self):
-        for url in ('http://i0.hdslb.com/x', 'https://i0.hdslb.com:444', 'https://evilh dslb.com',
+        for url in ('http://invalid.example/x', 'https://i0.hdslb.com:444', 'https://evilh dslb.com',
                     'https://evilhdslb.com', 'https://hdslb.com@localhost', 'https://hdslb.com.evil.net',
-                    'https://127.0.0.1/x', '//i0.hdslb.com/x'):
+                    'https://127.0.0.1/x', '//invalid.example/x'):
             with self.subTest(url=url), self.assertRaises(covers.CoverUnavailable):
                 covers.get_cover(dict(self.item, cover=url, cover_fid=None))
         self.http.assert_not_called()

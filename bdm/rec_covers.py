@@ -37,13 +37,26 @@ def _fetch(url, domains):
     for hop in range(3):
         if not url.isascii() or not url.isprintable() or url != url.strip():
             raise CoverUnavailable('invalid_url')
+        # 历史稿件保存的原图地址可能是 HTTP 或协议相对地址，实际请求始终走 HTTPS。
+        if hop == 0 and domains == _ORIGIN:
+            if url.startswith('//'):
+                url = 'https:' + url
+            elif url[:7].lower() == 'http://':
+                url = 'https://' + url[7:]
         parts = urlsplit(url)
         host = parts.hostname or ''
+        trusted = any(host == d or host.endswith('.' + d) for d in domains)
+        if domains == _CLOUD and hop > 0 and host == 'cloudcube.wuxi.cn':
+            trusted = True
         if (parts.scheme != 'https' or parts.username is not None or parts.port not in (None, 443)
                 or parts.netloc.lower() not in (host, host + ':443')
-                or not any(host == d or host.endswith('.' + d) for d in domains)
+                or not trusted
                 or not re.fullmatch('[a-z0-9.-]+', host)):
-            raise CoverUnavailable('untrusted_url')
+            # 不记录路径、签名参数或用户信息。
+            safe_host = host if re.fullmatch('[a-z0-9.-]+', host) else 'invalid'
+            raise CoverUnavailable(
+                f'untrusted_url hop={hop} scheme={parts.scheme} host={safe_host} port={parts.port}'
+            )
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise CoverUnavailable('timeout')
