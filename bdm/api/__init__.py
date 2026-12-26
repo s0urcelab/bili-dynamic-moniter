@@ -2,11 +2,17 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from flask import Flask
-from flask_jwt_extended import JWTManager, create_access_token, get_jwt, get_jwt_identity, set_access_cookies
+from flask_jwt_extended import (
+    JWTManager,
+    create_access_token,
+    get_jwt,
+    get_jwt_identity,
+    set_access_cookies,
+)
 from werkzeug.exceptions import HTTPException
 
 from bdm import config, db
-from bdm.api import admin_system, admin_videos, auth, public
+from bdm.api import admin_system, admin_videos, analysis, auth, public, reviews
 from bdm.api.common import ApiError, JSONProvider, fail
 from bdm.logs import setup_logging
 
@@ -77,4 +83,8 @@ def create_app():
 
     for bp in (auth.bp, public.bp, admin_videos.bp, admin_system.bp):
         app.register_blueprint(bp)
+    app.register_blueprint(analysis.admin)
+    app.register_blueprint(reviews.bp)
+    if config.ANALYSIS_TOKEN_SHA256:
+        app.register_blueprint(analysis.worker)
     return app

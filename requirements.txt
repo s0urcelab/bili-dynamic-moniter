@@ -9,3 +9,5 @@ tzdata
 yt-dlp>=2025.5.22
 shazamio>=0.8.1
 cloud189>=0.1.6
+Pillow>=11.3,<14
+urllib3>=2.5,<3
