@@ -4,9 +4,20 @@ from flask import Blueprint, request
 from flask_jwt_extended import verify_jwt_in_request
 
 from bdm import cloud, db, media, videos
-from bdm.api.common import (SONG_MATCHES, ApiError, body, int_arg, is_song_id, ok, page_args, paginate,
-                            search_ups, vids_from)
+from bdm.api.common import (
+    SONG_MATCHES,
+    ApiError,
+    body,
+    int_arg,
+    is_song_id,
+    ok,
+    page_args,
+    paginate,
+    search_ups,
+    vids_from,
+)
 from bdm.status import DStatus, ShazamStatus, UStatus
+from bdm.tasks import upload
 
 logger = logging.getLogger(__name__)
 
@@ -18,7 +29,7 @@ FILTERS = {
     'local': f'dstatus = {DStatus.LOCAL}',
     'archived': f'dstatus = {DStatus.CLOUD}',
     'download_failed': 'dstatus < 0',
-    'upload_failed': f'dstatus = {DStatus.LOCAL} AND fid IS NULL AND cloud_retry > 0',
+    'upload_failed': f'{upload.QUEUE} AND cloud_retry > 0',
     'selected': f'ustatus > {UStatus.DEFAULT}',
     'low_res': f'(low_res = 1 OR dstatus = {DStatus.LOW_RES})',
 }
@@ -92,7 +103,10 @@ def select():
     vids = vids_from(data)
     selected = data.get('selected', True) is not False
     ustatus = UStatus.SELECTED if selected else UStatus.DEFAULT
-    modified = db.update_videos(_in_vids(vids), vids, set={'ustatus': ustatus})
+    fields = {'ustatus': ustatus}
+    if selected:
+        fields.update(cloud_retry=0, cloud_error=None)
+    modified = db.update_videos(_in_vids(vids), vids, set=fields)
     return ok({'modified': modified}, '已精选' if selected else '已取消精选')
 
 
@@ -111,10 +125,10 @@ def retry_download():
 def retry_upload():
     vids = vids_from(body())
     modified = db.update_videos(
-        f'{_in_vids(vids)} AND dstatus = {DStatus.LOCAL} AND fid IS NULL', vids,
+        f'{_in_vids(vids)} AND {upload.QUEUE}', vids,
         set={'cloud_retry': 0}, unset=['cloud_error'],
     )
-    return ok({'modified': modified}, f'已重新加入上传队列 {modified} 个')
+    return ok({'modified': modified}, f'已重新加入上传队列 {modified} 个（仅限本地未上传的精选）')
 
 
 @bp.post('/reset-bgm')

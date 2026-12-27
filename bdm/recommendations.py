@@ -25,7 +25,7 @@ def inventory(connection=None):
              WHEN dstatus=201 THEN 'missing_fid' ELSE 'other' END AS stratum,
         count(*) AS total, sum(trim(cover)!='') AS cover_urls,
         sum(coalesce(cover_fid,'')!='') AS cloud_covers,
-        sum(dstatus=200 AND coalesce(fid,'')='' AND ustatus=0 AND downloaded_at IS NULL) AS no_auto_upload
+        sum(dstatus=200 AND coalesce(fid,'')='' AND ustatus=0) AS no_auto_upload
         FROM videos GROUP BY source, ustatus, dstatus, stratum ORDER BY source, ustatus, dstatus, stratum""")
     rows = [dict(row) for row in rows]
     return {'total': sum(r['total'] for r in rows), 'groups': rows}
@@ -54,6 +54,21 @@ def sample(row):
     }
 
 
+def frozen_feedback():
+    # 取每代稿件最后一次有效决定对应的原图摘要，不从当前文件猜测旧反馈。
+    return db.query("""WITH decisions AS (
+        SELECT i.instance_id,s.group_key,s.author_key,s.cover_hash,
+               CASE WHEN i.disposition='skipped' THEN 'dislike' ELSE i.rating END label,
+               row_number() OVER (PARTITION BY i.instance_id ORDER BY e.rowid DESC) n
+        FROM rec_events e JOIN rec_sessions t USING(session_id) JOIN rec_items i USING(item_id)
+        JOIN rec_runs r USING(run_id) JOIN rec_snapshots p USING(snapshot_id)
+        JOIN rec_samples s ON s.snapshot_id=r.snapshot_id AND s.instance_id=i.instance_id
+        WHERE e.type IN ('rate','collect','reject','like_delete','skip') AND s.cover_hash IS NOT NULL
+        AND (p.purpose='daily' OR r.status='sealed')
+        AND (i.disposition='rated' OR (p.purpose='blind' AND i.disposition='skipped'))
+    ) SELECT instance_id,group_key,author_key,cover_hash,label FROM decisions WHERE n=1""")
+
+
 def snapshot(data):
     phase, seed = data.get('phase'), data.get('seed', 42)
     excluded = data.get('exclude_vids', [])
@@ -72,6 +87,7 @@ def snapshot(data):
                            FROM videos JOIN rec_instances USING(vid)""")
         selected = {r['instance_id'] for r in rows if r['ustatus'] > 0}
         counts = Counter(selected=len(selected))
+        feedback = []
         if phase == 'baseline':
             items = [dict(sample(r), role='reference') for r in rows if r['ustatus'] > 0]
             counts['reference'] = len(items)
@@ -97,8 +113,29 @@ def snapshot(data):
                 for row in db.query("""SELECT instance_id FROM rec_items
                 JOIN rec_active USING(run_id) WHERE purpose='blind' """)
             }
+            # 已封存盲评中的跳过表示明确拒绝。只解释历史标签，绝不补删文件。
+            rejected = {
+                r['instance_id']
+                for r in db.query("""SELECT DISTINCT i.instance_id
+                FROM rec_items i JOIN rec_runs USING(run_id) JOIN rec_snapshots USING(snapshot_id)
+                WHERE purpose='blind' AND status='sealed' AND disposition='skipped'""")
+            }
             blocked = set(excluded)
-            forbidden = set()
+            excluded_groups = {
+                sample(r)['group_key'] for r in rows if r['vid'] in blocked or r['instance_id'] in in_review
+            }
+            feedback = [r for r in frozen_feedback() if r['group_key'] not in excluded_groups]
+            if feedback:
+                counts['feedback'] = len(feedback)
+            forbidden = {r['group_key'] for r in feedback}
+            if purpose == 'blind':
+                forbidden.update(
+                    r['group_key']
+                    for r in db.query("""SELECT DISTINCT s.group_key
+                    FROM rec_items i JOIN rec_runs r USING(run_id) JOIN rec_snapshots p USING(snapshot_id)
+                    JOIN rec_samples s ON s.snapshot_id=r.snapshot_id AND s.instance_id=i.instance_id
+                    WHERE p.purpose='blind' AND r.status='sealed'""")
+                )
             candidates = defaultdict(list)
             items = []
             for row in rows:
@@ -117,7 +154,8 @@ def snapshot(data):
                     if key in before and key in selected and s['vid'] not in blocked:
                         items.append(dict(s, role='reference'))
                 elif (
-                    state.get('rating')
+                    key in rejected
+                    or state.get('rating')
                     or state.get('cooling')
                     or state.get('watch') == 'watched'
                     or (purpose == 'blind' and state.get('watch') == 'watching')
@@ -140,6 +178,11 @@ def snapshot(data):
             (sid, phase, purpose, seed, db.dumps(counts)),
         )
         c.executemany(
+            """INSERT INTO rec_feedback(snapshot_id,instance_id,group_key,author_key,cover_hash,label)
+                  VALUES(:snapshot_id,:instance_id,:group_key,:author_key,:cover_hash,:label)""",
+            (dict(r, snapshot_id=sid) for r in feedback),
+        )
+        c.executemany(
             """INSERT INTO rec_samples(snapshot_id,instance_id,vid,role,group_key,author_key,stratum,cover_rev)
                          VALUES(:snapshot_id,:instance_id,:vid,:role,:group_key,:author_key,:stratum,:cover_rev)""",
             (dict(s, snapshot_id=sid) for s in items),
@@ -149,7 +192,7 @@ def snapshot(data):
 
 def queue(run):
     rows = db.query(
-        """SELECT s.instance_id,vid,role,author_key,visual,fused,neighbors_json FROM rec_results r
+        """SELECT s.instance_id,vid,role,author_key,visual,fused,preference,author_only,neighbors_json FROM rec_results r
                        JOIN rec_samples s ON s.instance_id=r.instance_id AND s.snapshot_id=?
                        WHERE run_id=? AND status='ok' """,
         (run['snapshot_id'], run['run_id']),
@@ -163,8 +206,15 @@ def queue(run):
             raise ApiError('近邻未成功提取', 422)
     authors = {r['author_key'] for r in refs.values()}
     visual = sorted(pool, key=lambda r: (-r['visual'], r['vid']))
+    personalized = any(r['preference'] is not None for r in pool)
+    if personalized and any(r['preference'] is None or r['author_only'] is None for r in pool):
+        raise ApiError('个人偏好结果不完整', 422)
+    if personalized:
+        preference = sorted(pool, key=lambda r: (-r['preference'], r['vid']))
     if run['purpose'] == 'daily':
-        return [(r['instance_id'], {'visual': i}) for i, r in enumerate(visual, 1)]
+        order = preference if personalized else visual
+        name = 'preference' if personalized else 'visual'
+        return [(r['instance_id'], {name: i}) for i, r in enumerate(order, 1)]
 
     def shuffle(items, label):
         return sorted(items, key=lambda r: (digest(run['seed'], label, r['vid']), r['vid']))
@@ -175,6 +225,11 @@ def queue(run):
         'fused': sorted(pool, key=lambda r: (-r['fused'], r['vid'])),
         'new_author': [r for r in visual if r['author_key'] and r['author_key'] not in authors],
     }
+    if personalized:
+        del groups['visual'], groups['new_author']
+        groups['author_only'] = sorted(shuffle(pool, 'author-tie'), key=lambda r: -r['author_only'])
+        groups['preference'] = preference
+        groups['low_score'] = shuffle(preference[-max(50, len(pool) // 5) :], 'low-score')
     ranks = defaultdict(dict)
     for name, group in groups.items():
         for rank, r in enumerate(group[:50], 1):

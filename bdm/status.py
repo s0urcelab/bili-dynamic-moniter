@@ -15,6 +15,9 @@ BGM 识别（shazam_id）：0 待识别，正数为 Shazam 曲目 id，负数为
 class DStatus:
     PENDING = 0
     DOWNLOADING = 100
+    REJECTING = 149  # 已记录评价，视频清理待完成
+    REJECTED = 150  # 已拒绝并移除本地视频；保留反馈，不参与自动下载
+    LIKED_REMOVED = 151  # 不错：保留评价，不保留视频
     LOCAL = 200     # 本地文件已就绪，等待上传/识别
     CLOUD = 201     # 已上传云盘且识别完成，本地文件已清理
 
@@ -51,6 +54,9 @@ class Source:
 DSTATUS_LABELS = {
     DStatus.PENDING: '待下载',
     DStatus.DOWNLOADING: '下载中',
+    DStatus.REJECTING: '已评价（待清理）',
+    DStatus.REJECTED: '已拒绝',
+    DStatus.LIKED_REMOVED: '不错（视频已删）',
     DStatus.LOCAL: '本地',
     DStatus.CLOUD: '云盘',
     DStatus.FAILED: '下载失败',

@@ -1,5 +1,7 @@
 """推荐分析表。由 db.init 的事务逐条执行，禁止 executescript 隐式提交。"""
 
+from bdm.reject_schema import SCHEMA as REJECT_SCHEMA
+
 SCHEMA = [
     """CREATE TABLE rec_instances (
         vid TEXT PRIMARY KEY REFERENCES videos(vid) ON DELETE CASCADE,
@@ -94,8 +96,29 @@ REVIEW_SCHEMA = [
 ]
 
 
+PREFERENCE_SCHEMA = [
+    """CREATE TABLE rec_feedback (
+        snapshot_id TEXT NOT NULL REFERENCES rec_snapshots, instance_id TEXT NOT NULL
+        REFERENCES rec_instances(instance_id) ON DELETE CASCADE, group_key TEXT NOT NULL,
+        author_key TEXT, cover_hash TEXT NOT NULL, label TEXT NOT NULL,
+        PRIMARY KEY(snapshot_id,instance_id)
+    ) STRICT""",
+    'CREATE INDEX rec_feedback_by_instance ON rec_feedback(instance_id)',
+    'ALTER TABLE rec_results ADD COLUMN preference REAL',
+    'ALTER TABLE rec_results ADD COLUMN author_only REAL',
+    'ALTER TABLE rec_runs ADD COLUMN preference_json TEXT',
+    """CREATE TRIGGER rec_invalidate_feedback BEFORE DELETE ON rec_instances BEGIN
+        UPDATE rec_snapshots SET stale=1 WHERE snapshot_id IN
+            (SELECT snapshot_id FROM rec_feedback WHERE instance_id=old.instance_id);
+        UPDATE rec_runs SET status='failed' WHERE status='collecting' AND snapshot_id IN
+            (SELECT snapshot_id FROM rec_feedback WHERE instance_id=old.instance_id);
+    END""",
+]
+
+
 def migrate(conn, version=0):
-    for sql in ([] if version == 2 else SCHEMA) + REVIEW_SCHEMA:
+    statements = (SCHEMA if version < 2 else []) + (REVIEW_SCHEMA if version < 3 else [])
+    for sql in statements + PREFERENCE_SCHEMA + REJECT_SCHEMA:
         conn.execute(sql)
     if conn.execute('PRAGMA foreign_key_check').fetchone():
         raise RuntimeError('推荐表迁移外键检查失败')

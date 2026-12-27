@@ -20,7 +20,7 @@ from bdm import config
 from bdm.status import DStatus, ShazamStatus, UStatus
 
 BUSY_TIMEOUT = 15
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 BGM_MATCHED = 1
 
 # 已发布：精选且本地/云盘。查询中必须原样使用这段文本才能命中下面的部分索引；
@@ -181,7 +181,7 @@ def init():
         version = c.execute('PRAGMA user_version').fetchone()[0]
         if version == SCHEMA_VERSION:
             return
-        if version not in (0, 1, 2):
+        if version not in (0, 1, 2, 3):
             raise RuntimeError(f'数据库结构版本 {version} 与程序（{SCHEMA_VERSION}）不一致')
         if version == 0:
             for statement in SCHEMA:

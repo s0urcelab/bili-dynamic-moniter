@@ -102,10 +102,49 @@ def test_worker_roundtrip(tmp_path, monkeypatch):
                 'payload': {'rating': 'pick'},
             }
             assert admin.post(root + '/events', json=event).json['data']['revision'] == 1
+            # Seal human labels; never treat unreviewed samples as negative.
+            for n in range(1, 11):
+                iid = db.scalar('SELECT item_id FROM rec_items WHERE run_id=? AND seq=?', (rid, n + 1))
+                body = dict(event, item_id=iid, event_id=f'evt{n}', session_id=f'sess{n}')
+                if n > 4:
+                    body.update(type='skip', payload={})
+                assert admin.post(root + '/events', json=body).status_code == 200
             report = admin.post(root + '/runs/' + rid + '/seal', json={'confirm': True}).json['data']
             assert report['unique_total'] == result['queue_size']
-            assert report['picks'][0]['vid'] == item['vid']
+            assert item['vid'] in {r['vid'] for r in report['picks']}
             assert db.get_video(item['vid'])['ustatus'] == 0
+            for purpose in ('blind', 'daily'):
+                base = admin.post(path, json={'phase': 'baseline', 'purpose': purpose}).json['data']
+                snap = admin.post(
+                    path, json={'phase': 'frozen', 'purpose': purpose, 'baseline_id': base['snapshot_id']}
+                ).json['data']
+                assert snap['counts']['feedback'] == 11
+                assert not db.scalar(
+                    """SELECT 1 FROM rec_feedback f JOIN rec_samples s USING(snapshot_id,group_key)
+                                     WHERE s.role='candidate' AND snapshot_id=?""",
+                    (snap['snapshot_id'],),
+                )
+                with open_store(tmp_path / purpose) as fresh:
+                    result = Runner(api, fresh, factory=Encoder).start(snap['snapshot_id'], 'a' * 40)
+                    run = result['run_id']
+                    assert fresh.db.execute('SELECT count(*) FROM preference_models').fetchone()[0] == 1
+                    assert db.scalar('SELECT preference_json FROM rec_runs WHERE run_id=?', (run,))
+                    if purpose == 'blind':
+                        second = admin.post(root + '/runs/' + run + '/seal', json={'confirm': True}).json['data']
+                        assert set(second['groups']) == {
+                            'random',
+                            'author_only',
+                            'preference',
+                            'low_score',
+                            'fused',
+                        }
+                    else:
+                        assert (
+                            db.scalar('SELECT ranks_json FROM rec_items WHERE run_id=? AND seq=1', (run,)).count(
+                                'preference'
+                            )
+                            == 1
+                        )
     finally:
         api.close()
         db.close()

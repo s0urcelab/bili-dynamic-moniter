@@ -1,5 +1,5 @@
 """
-把本地（LOCAL）且尚未上传的稿件传到天翼云盘。
+把本地（LOCAL）且尚未上传的精选稿件传到天翼云盘。
 
 单个稿件失败会累加 cloud_retry，达到上限后不再自动重试；
 连续 UPLOAD_PAUSE_THRESHOLD 个稿件失败（通常是登录失效或云盘异常）时自动暂停本阶段。
@@ -8,6 +8,7 @@ import logging
 from datetime import datetime, timezone
 
 from bdm import cloud, config, db, media, videos
+from bdm.reject_lock import video_lock
 from bdm.status import DStatus, UStatus
 from bdm.tasks import state
 
@@ -15,9 +16,8 @@ logger = logging.getLogger(__name__)
 
 STAGE = 'upload'
 
-# 接入云盘之前下载的非精选稿件没有 downloaded_at，只留在本地，不补传
-QUEUE = (f'dstatus = {DStatus.LOCAL} AND fid IS NULL '
-         f'AND (ustatus >= {UStatus.SELECTED} OR downloaded_at IS NOT NULL)')
+# 新下载和历史库存采用同一策略：未精选只保留在本地。
+QUEUE = f'dstatus = {DStatus.LOCAL} AND fid IS NULL AND ustatus >= {UStatus.SELECTED}'
 
 
 def candidates(limit):
@@ -25,12 +25,21 @@ def candidates(limit):
 
 
 def upload_one(item):
-    """返回 False 表示本地文件缺失、已退回下载阶段。"""
+    """与主动拒绝互斥，覆盖远端上传、写回 fid 和本地收尾。"""
+    vid = item['vid']
+    with video_lock(vid) as acquired:
+        if not acquired:
+            return False
+        current = db.find_video(f'vid=? AND {QUEUE}', (vid,))
+        return _upload_locked(current) if current else False
+
+
+def _upload_locked(item):
     vid = item['vid']
     files = media.video_files(item)
     if not files:
         logger.warning('本地文件不存在，退回下载阶段：%s', vid)
-        db.update_videos('vid = ?', (vid,), set={'dstatus': DStatus.FILE_MISSING, 'dl_error': '上传时找不到本地文件'})
+        db.update_videos(f'vid = ? AND {QUEUE}', (vid,), set={'dstatus': DStatus.FILE_MISSING, 'dl_error': '上传时找不到本地文件'})
         return False
 
     if item.get('stale_fid') or item.get('stale_cover_fid'):

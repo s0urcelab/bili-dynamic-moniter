@@ -1,4 +1,4 @@
-"""管理员单条试评。报告只在封存时生成，不修改稿件发布状态。"""
+"""管理员单条筛选。盲评不公开；仅显式确认清理的评价可删除本地和云盘视频。"""
 
 import hashlib
 import json
@@ -9,18 +9,23 @@ from itertools import combinations
 from flask import Blueprint, Response, request
 from flask_jwt_extended import verify_jwt_in_request
 
-from bdm import db
+from bdm import db, reject_cleanup
 from bdm.api.common import ApiError, body, int_arg, ok
 from bdm.rec_covers import CoverUnavailable, get_cover
+from bdm.reject_lock import video_lock
+from bdm.status import UStatus
 
 bp = Blueprint('reviews', __name__, url_prefix='/api/admin/recommendations')
+CLEANUP_RATINGS = {'reject': 'dislike', 'like_delete': 'like'}
 DECISIONS = {
     'rate': 'rated',
+    'collect': 'rated',
+    **dict.fromkeys(CLEANUP_RATINGS, 'rated'),
     'skip': 'skipped',
     'already_seen': 'already_seen',
     'playback_error': 'technical_error',
 }
-RATINGS = ('pick', 'like', 'neutral', 'dislike')
+RATINGS = ('pick', 'like', 'neutral')
 
 
 @bp.before_request
@@ -39,6 +44,25 @@ def purpose():
     if value not in ('blind', 'daily'):
         raise ApiError('未知队列用途')
     return value
+
+
+@bp.get('/cleanup')
+def pending_cleanup():
+    return ok({'items': db.query('SELECT event_id,vid FROM rec_reject_cleanup ORDER BY rowid LIMIT 50')})
+
+
+@bp.post('/cleanup/retry')
+def retry_cleanup():
+    eid = body().get('event_id')
+    if not isinstance(eid, str) or not eid:
+        raise ApiError('需要原拒绝事件')
+    vid = db.scalar('SELECT vid FROM rec_reject_cleanup WHERE event_id=?', (eid,))
+    if vid:
+        with video_lock(vid) as acquired:
+            if not acquired:
+                raise ApiError('正在清理，请稍后重试', 409)
+            reject_cleanup.finish(eid)
+    return ok({'pending': False})
 
 
 @bp.get('/runs')
@@ -156,13 +180,37 @@ def progress(payload, session, state):
             state['watch'] = 'watching'
 
 
-def decision(event, item, state):
+def validate_cleanup(item, state, session, event):
+    payload = event['payload']
+    if payload.get('delete_local') is not True or payload.get('delete_cloud') is not True:
+        raise ApiError('需要明确确认删除本地和云盘视频')
+    if (
+        item['disposition'] != 'pending'
+        or state['rating'] is not None
+        or state['last_session'] != session['session_id']
+        or session['elapsed_ms'] < 400
+    ):
+        raise ApiError('只能清理本次已播放的待评视频', 409)
+
+
+def decision(event, item, state, session):
     kind = event['type']
     if type(event.get('revision')) is not int or event['revision'] != state['revision']:
         raise ApiError('评价版本冲突', 409)
-    if item['disposition'] == 'rated' and kind != 'rate':
+    if item['disposition'] == 'rated' and kind not in ('rate', 'collect'):
         raise ApiError('已评价条目只能改评', 409)
-    if kind == 'rate':
+    if kind == 'collect':
+        if item['purpose'] != 'daily' or event['payload'].get('publish') is not True:
+            raise ApiError('仅日常模式可确认公开收藏', 422)
+        db.execute(
+            'UPDATE videos SET ustatus=?,cloud_retry=0,cloud_error=NULL WHERE vid=?',
+            (UStatus.SELECTED, item['vid']),
+        )
+        state.update(rating='pick', cooldown_until=None)
+    elif kind in CLEANUP_RATINGS:
+        validate_cleanup(item, state, session, event)
+        state.update(rating=CLEANUP_RATINGS[kind], cooldown_until=None)
+    elif kind == 'rate':
         rating = event['payload'].get('rating')
         if rating not in RATINGS:
             raise ApiError('评价无效')
@@ -176,7 +224,7 @@ def decision(event, item, state):
     item['disposition'] = DECISIONS[kind]
     db.execute(
         'UPDATE rec_items SET disposition=?,rating=? WHERE item_id=?',
-        (item['disposition'], state['rating'] if kind == 'rate' else None, event['item_id']),
+        (item['disposition'], state['rating'] if item['disposition'] == 'rated' else None, event['item_id']),
     )
 
 
@@ -186,7 +234,7 @@ def events():
     for field in ('event_id', 'session_id', 'item_id', 'run_id', 'type'):
         if not isinstance(event.get(field), str) or not 0 < len(event[field]) <= 128:
             raise ApiError(f'{field} 无效')
-    kind, sid, eid = event['type'], event['session_id'], event['event_id']
+    kind, eid = event['type'], event['event_id']
     payload = event.setdefault('payload', {})
     if not isinstance(payload, dict) or kind not in (
         *DECISIONS,
@@ -198,6 +246,24 @@ def events():
     ):
         raise ApiError('事件无效')
     digest = hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
+    if kind not in CLEANUP_RATINGS:
+        return record_event(event, digest)
+    vid = db.scalar(
+        'SELECT vid FROM rec_items JOIN rec_instances USING(instance_id) WHERE item_id=?', (event['item_id'],)
+    )
+    if vid is None:
+        raise ApiError('条目已失效', 410)
+    with video_lock(vid) as acquired:
+        if not acquired:
+            raise ApiError('正在上传或清理，请稍后重试', 409)
+        response = record_event(event, digest, vid)
+        reject_cleanup.finish(eid)
+        return response
+
+
+def record_event(event, digest, locked_vid=None):
+    kind, sid, eid = event['type'], event['session_id'], event['event_id']
+    payload = event['payload']
     with db.transaction():
         old = db.query_one('SELECT digest,response_json FROM rec_events WHERE event_id=?', (eid,))
         if old:
@@ -205,10 +271,10 @@ def events():
                 raise ApiError('事件冲突', 409)
             return ok(json.loads(old['response_json']))
         item = db.query_one(
-            'SELECT i.instance_id,i.disposition' + ITEMS + ' AND i.item_id=? AND i.run_id=?',
+            'SELECT i.instance_id,i.disposition,n.vid,s.purpose' + ITEMS + ' AND i.item_id=? AND i.run_id=?',
             (event['item_id'], event['run_id']),
         )
-        if not item:
+        if not item or (locked_vid is not None and item['vid'] != locked_vid):
             raise ApiError('条目已失效', 410)
         iid = item['instance_id']
         db.execute('INSERT OR IGNORE INTO rec_state(instance_id) VALUES(?)', (iid,))
@@ -222,7 +288,7 @@ def events():
         if new.rowcount:
             state['last_session'] = sid
         if kind in DECISIONS:
-            decision(event, item, state)
+            decision(event, item, state, session)
         elif kind == 'progress':
             progress(payload, session, state)
         elif state['last_session'] == sid:
@@ -249,11 +315,17 @@ def events():
                       VALUES(?,?,?,?,?,?)""",
             (eid, sid, kind, digest, db.dumps(payload), db.dumps(result)),
         )
+        if kind in CLEANUP_RATINGS:
+            reject_cleanup.prepare(eid, item['vid'])
     return ok(result)
 
 
 def aggregate(rid, mode):
     names = ['visual', 'random', 'fused', 'new_author'] if mode == 'blind' else ['visual']
+    if db.scalar('SELECT preference_json FROM rec_runs WHERE run_id=?', (rid,)):
+        names = (
+            ['random', 'author_only', 'fused', 'preference', 'low_score'] if mode == 'blind' else ['preference']
+        )
     fields = (
         'total',
         'rated',

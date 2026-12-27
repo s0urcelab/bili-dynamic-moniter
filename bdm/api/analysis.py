@@ -131,6 +131,43 @@ def status(rid):
     return summary(get_run(rid))
 
 
+@worker.get('/runs/<rid>/feedback')
+def feedback(rid):
+    run = get_run(rid)
+    if run['status'] != 'collecting':
+        raise ApiError('批次不可训练', 409)
+    offset = int_arg('offset', 0, minimum=0)
+    rows = db.query(
+        """SELECT instance_id,group_key,author_key,label,cover_hash FROM rec_feedback
+                       WHERE snapshot_id=? ORDER BY instance_id LIMIT 200 OFFSET ?""",
+        (run['snapshot_id'], offset),
+    )
+    return ok({'items': rows})
+
+
+@worker.get('/runs/<rid>/feedback/<instance>/cover')
+def feedback_cover(rid, instance):
+    from bdm.rec_covers import CoverUnavailable, get_cover
+
+    run = get_run(rid)
+    if run['status'] != 'collecting':
+        raise ApiError('批次不可训练', 409)
+    row = db.query_one(
+        """SELECT vid,cover_hash FROM rec_feedback JOIN rec_instances USING(instance_id)
+                         WHERE snapshot_id=? AND instance_id=?""",
+        (run['snapshot_id'], instance),
+    )
+    if not row:
+        raise ApiError('未找到训练样本', 404)
+    try:
+        raw, mime, sha, _ = get_cover(db.get_video(row['vid']), row['cover_hash'])
+    except CoverUnavailable:
+        raise ApiError('训练封面不可用', 404)
+    resp = Response(raw, mimetype=mime, headers={'Cache-Control': 'private, no-cache'})
+    resp.set_etag(sha)
+    return resp
+
+
 @worker.get('/runs/<rid>/samples')
 def samples(rid):
     run = get_run(rid)
@@ -222,7 +259,8 @@ def validate(item, known, k):
 
 @worker.put('/runs/<rid>/batches/<int:batch>')
 def submit(rid, batch):
-    items = body().get('items')
+    payload = body()
+    items = payload.get('items')
     if (
         not 1 <= batch < 2**31
         or not isinstance(items, list)
@@ -258,7 +296,35 @@ def submit(rid, batch):
                 [run['snapshot_id'], *vids],
             )
         }
-        values = [validate(i, known, k) for i in items]
+        meta = payload.get('preference_model')
+        if meta is not None:
+            if (
+                not isinstance(meta, dict)
+                or meta.get('version') != 'lr-v1'
+                or not json.loads(run['counts_json']).get('feedback')
+                or not isinstance(meta.get('training_sha256'), str)
+                or len(meta['training_sha256']) != 64
+                or len(db.dumps(meta)) > 4096
+            ):
+                raise ApiError('偏好模型参数无效', 422)
+            encoded = json.dumps(meta, sort_keys=True)
+            if run['preference_json'] is None and not db.scalar(
+                'SELECT 1 FROM rec_batches WHERE run_id=?', (rid,)
+            ):
+                c.execute('UPDATE rec_runs SET preference_json=? WHERE run_id=?', (encoded, rid))
+            elif run['preference_json'] != encoded:
+                raise ApiError('偏好模型批次冲突', 409)
+        elif run['preference_json']:
+            raise ApiError('缺少偏好模型参数', 409)
+        values = []
+        for i in items:
+            value = validate(i, known, k)
+            scores = (None, None)
+            if meta and i['status'] == 'ok' and known[i['vid']]['role'] == 'candidate':
+                scores = (i.get('preference'), i.get('author_only'))
+                if not all(number(x, 0, 1) for x in scores):
+                    raise ApiError('个人偏好分数无效', 422)
+            values.append((*value, *scores))
         ids = [v[0] for v in values]
         if db.scalar(
             f'SELECT 1 FROM rec_results WHERE run_id=? AND instance_id IN ({db.marks(ids)})', [rid, *ids]
@@ -267,8 +333,8 @@ def submit(rid, batch):
         failed = sum(v[1] == 'error' for v in values)
         c.execute('INSERT INTO rec_batches VALUES(?,?,?,?,?)', (rid, batch, digest, len(items), failed))
         c.executemany(
-            """INSERT INTO rec_results(run_id,batch_no,instance_id,status,visual,author,fused,neighbors_json,reason)
-                         VALUES(?,?,?,?,?,?,?,?,?)""",
+            """INSERT INTO rec_results(run_id,batch_no,instance_id,status,visual,author,fused,neighbors_json,reason,preference,author_only)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
             ((rid, batch, *v) for v in values),
         )
     return ok({'run_id': rid, 'batch_no': batch, 'accepted': len(items), 'failed': failed})
